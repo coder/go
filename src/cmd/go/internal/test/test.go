@@ -1908,8 +1908,8 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 
 	// Load list of referenced environment variables and files
 	// from last run of testID, and compute hash of that content.
-	data, entry, err := cache.GetBytes(cache.Default(), testID)
-	if !bytes.HasPrefix(data, testlogMagic) || data[len(data)-1] != '\n' {
+	testlog, entry, err := cache.GetBytes(cache.Default(), testID)
+	if !bytes.HasPrefix(testlog, testlogMagic) || testlog[len(testlog)-1] != '\n' {
 		if cache.DebugTest {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "testcache: %s: input list not found: %v\n", a.Package.ImportPath, err)
@@ -1919,7 +1919,7 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 		}
 		return false
 	}
-	testInputsID, err := computeTestInputsID(a, data)
+	testInputsID, err := computeTestInputsID(a, testlog)
 	if err != nil {
 		return false
 	}
@@ -1929,9 +1929,11 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 
 	// Parse cached result in preparation for changing run time to "(cached)".
 	// If we can't parse the cached result, don't use it.
-	data, entry, err = cache.GetBytes(cache.Default(), testAndInputKey(testID, testInputsID))
+	data, entry, err := cache.GetBytes(cache.Default(), testAndInputKey(testID, testInputsID))
 
-	// Merge cached cover profile data to cover profile.
+	// Find the cached cover profile. It is merged into the
+	// cover profile only once we commit to using the cached result.
+	var coverProfile string
 	if testCoverProfile != "" {
 		// Specifically ignore entry as it will be the same as above.
 		cpData, _, err := cache.GetFile(cache.Default(), coverProfileAndInputKey(testID, testInputsID, c.covMeta))
@@ -1941,7 +1943,7 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 			}
 			return false
 		}
-		mergeCoverProfile(cpData)
+		coverProfile = cpData
 	} else if c.covMeta != (cache.ActionID{}) {
 		// If we have a coverage metadata hash but no testCoverProfile, we're collecting
 		// coverage for out-of-band packages. Check if the coverage profile cache is still
@@ -1988,7 +1990,26 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 	}
 	j += i + len("ok  \t") + 1
 
+	if testID == c.id2 && c.id1 != (cache.ActionID{}) {
+		// The link action ID missed, but the test binary content ID hit:
+		// different link inputs produced the same test binary.
+		// Save the result under the link action ID as well, so that
+		// the next run with the same link inputs can skip the link step.
+		// See go.dev/issue/49267.
+		var profile []byte
+		var err error
+		if coverProfile != "" {
+			profile, err = os.ReadFile(coverProfile)
+		}
+		if err == nil {
+			c.save(a, c.id1, testInputsID, testlog, data, profile)
+		}
+	}
+
 	// Committed to printing.
+	if coverProfile != "" {
+		mergeCoverProfile(coverProfile)
+	}
 	c.buf = new(bytes.Buffer)
 	c.buf.Write(data[:j])
 	c.buf.WriteString("(cached)")
@@ -2186,32 +2207,27 @@ func (c *runCache) saveOutput(a *work.Action) {
 			return
 		}
 	}
-	if c.id1 != (cache.ActionID{}) {
-		if cache.DebugTest {
-			fmt.Fprintf(os.Stderr, "testcache: %s: save test ID %x => input ID %x => %x\n", a.Package.ImportPath, c.id1, testInputsID, testAndInputKey(c.id1, testInputsID))
-		}
-		cache.PutNoVerify(cache.Default(), c.id1, bytes.NewReader(testlog))
-		cache.PutNoVerify(cache.Default(), testAndInputKey(c.id1, testInputsID), bytes.NewReader(a.TestOutput.Bytes()))
-		if coverProfile != nil {
-			cache.PutNoVerify(cache.Default(), coverProfileAndInputKey(c.id1, testInputsID, c.covMeta), bytes.NewReader(coverProfile))
-		} else if c.covMeta != (cache.ActionID{}) {
-			// Write a sentinel so the else-if branch in tryCacheWithID can verify
-			// that the covMeta hash has not changed since the last run.
-			cache.PutNoVerify(cache.Default(), coverProfileAndInputKey(c.id1, testInputsID, c.covMeta), bytes.NewReader(nil))
+	for _, id := range []cache.ActionID{c.id1, c.id2} {
+		if id != (cache.ActionID{}) {
+			c.save(a, id, testInputsID, testlog, a.TestOutput.Bytes(), coverProfile)
 		}
 	}
-	if c.id2 != (cache.ActionID{}) {
-		if cache.DebugTest {
-			fmt.Fprintf(os.Stderr, "testcache: %s: save test ID %x => input ID %x => %x\n", a.Package.ImportPath, c.id2, testInputsID, testAndInputKey(c.id2, testInputsID))
-		}
-		cache.PutNoVerify(cache.Default(), c.id2, bytes.NewReader(testlog))
-		cache.PutNoVerify(cache.Default(), testAndInputKey(c.id2, testInputsID), bytes.NewReader(a.TestOutput.Bytes()))
-		if coverProfile != nil {
-			cache.PutNoVerify(cache.Default(), coverProfileAndInputKey(c.id2, testInputsID, c.covMeta), bytes.NewReader(coverProfile))
-		} else if c.covMeta != (cache.ActionID{}) {
-			// Sentinel for covMeta validity; see comment in id1 block above.
-			cache.PutNoVerify(cache.Default(), coverProfileAndInputKey(c.id2, testInputsID, c.covMeta), bytes.NewReader(nil))
-		}
+}
+
+// save stores a test result under testID: the test log, the test output,
+// and, if testCoverProfile is set, the cover profile.
+func (c *runCache) save(a *work.Action, testID, testInputsID cache.ActionID, testlog, output, coverProfile []byte) {
+	if cache.DebugTest {
+		fmt.Fprintf(os.Stderr, "testcache: %s: save test ID %x => input ID %x => %x\n", a.Package.ImportPath, testID, testInputsID, testAndInputKey(testID, testInputsID))
+	}
+	cache.PutNoVerify(cache.Default(), testID, bytes.NewReader(testlog))
+	cache.PutNoVerify(cache.Default(), testAndInputKey(testID, testInputsID), bytes.NewReader(output))
+	if testCoverProfile != "" {
+		cache.PutNoVerify(cache.Default(), coverProfileAndInputKey(testID, testInputsID, c.covMeta), bytes.NewReader(coverProfile))
+	} else if c.covMeta != (cache.ActionID{}) {
+		// Write a sentinel so the else-if branch in tryCacheWithID can verify
+		// that the covMeta hash has not changed since the last run.
+		cache.PutNoVerify(cache.Default(), coverProfileAndInputKey(testID, testInputsID, c.covMeta), bytes.NewReader(nil))
 	}
 }
 

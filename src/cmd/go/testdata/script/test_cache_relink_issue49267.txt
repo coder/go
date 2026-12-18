@@ -1,0 +1,106 @@
+# Test that a test result found using the test binary's content ID
+# is also saved under the link action ID, so that identical
+# subsequent runs do not relink the test binary (golang.org/issue/49267).
+
+[short] skip
+[!compiler:gc] skip
+[GODEBUG:gocacheverify=1] skip
+
+# We're testing cache behavior, so start with a clean GOCACHE.
+env GOCACHE=$WORK/cache
+
+# The first run links and runs the test.
+go test -x m/p
+stdout '^ok\s+m/p\s+[0-9.]+s$'
+stderr 'link(\.exe"?)? -'
+stderr 'p\.test(\.exe)? -test\.'
+
+# Changing code that the linker discards changes the link action ID,
+# but not the test binary. The test binary is linked again,
+# but the cached result is used without running the test.
+cp dead2.txt q/dead.go
+go test -x m/p
+stdout '^ok\s+m/p\s+\(cached\)$'
+stderr 'link(\.exe"?)? -'
+! stderr 'p\.test(\.exe)? -test\.'
+
+# Now the result is also cached under the new link action ID,
+# so the test binary is not linked again.
+go test -x m/p
+stdout '^ok\s+m/p\s+\(cached\)$'
+! stderr 'link(\.exe"?)? -'
+! stderr 'p\.test(\.exe)? -test\.'
+
+# Changes to the inputs of the test still invalidate the result.
+env TESTKEY=y
+go test -x m/p
+! stdout '\(cached\)'
+stderr 'p\.test(\.exe)? -test\.'
+env TESTKEY=
+
+# The same applies to cached cover profiles.
+# Each cached profile must be merged exactly once.
+cp dead1.txt q/dead.go
+go test -x -coverprofile=cover1.out m/p
+! stdout '\(cached\)'
+stderr 'p\.test(\.exe)? -test\.'
+cp dead2.txt q/dead.go
+go test -x -coverprofile=cover2.out m/p
+stdout '^ok\s+m/p\s+\(cached\)\s+coverage:'
+stderr 'link(\.exe"?)? -'
+! stderr 'p\.test(\.exe)? -test\.'
+cmp cover1.out cover2.out
+go test -x -coverprofile=cover3.out m/p
+stdout '^ok\s+m/p\s+\(cached\)\s+coverage:'
+! stderr 'link(\.exe"?)? -'
+! stderr 'p\.test(\.exe)? -test\.'
+cmp cover1.out cover3.out
+
+# After go clean -testcache, the test runs again,
+# and its cover profile does not include expired cached data.
+go clean -testcache
+go test -x -coverprofile=cover4.out m/p
+! stdout '\(cached\)'
+stderr 'p\.test(\.exe)? -test\.'
+cmp cover1.out cover4.out
+
+-- go.mod --
+module m
+
+go 1.26
+-- p/p.go --
+package p
+
+import "m/q"
+
+func F() int { return q.Used() }
+-- p/p_test.go --
+package p
+
+import (
+	"os"
+	"testing"
+)
+
+func TestF(t *testing.T) {
+	os.Getenv("TESTKEY")
+	if F() != 1 {
+		t.Fatal("bad")
+	}
+}
+-- q/q.go --
+package q
+
+func Used() int { return 1 }
+-- q/dead.go --
+package q
+
+func Unused() int { return 1 }
+-- dead1.txt --
+package q
+
+func Unused() int { return 1 }
+-- dead2.txt --
+package q
+
+func Unused() int { return 2 }
